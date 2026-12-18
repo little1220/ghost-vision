@@ -17,7 +17,7 @@ Supports:
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, Sequence
 
 import numpy as np
@@ -27,7 +27,8 @@ VLM_SYSTEM_PROMPT_ZH = (
     "你看到的图片经过了「Ghost Vision 时序残影」处理，用来在单张图里表达连续动作：\n"
     "- 画面主体与静止背景（UI/文字）保持 100% 清晰实色，代表「当前最新帧」（新来的）；\n"
     "- 运动物体的尾迹保留物体原本颜色，按时间由远到近呈现「淡且虚化的远残影（t-2）→ 半透明近残影（t-1）→ 清晰实色本体（现在 t0）」；\n"
-    "- 若遇到硬切镜头或剧烈跳变，画面会自动切换为「左→中→右 1×3 横排三连格」；\n"
+    "- 若遇到硬切镜头、剧烈跳变，或大部分画面都在变（如镜头推拉），画面会自动切换为「左→中→右 1×3 横排三连格」，"
+    "每格是一帧完整画面（最左最早，最右最新），没有残影，请逐格对比；\n"
     "- 如附带 motion_hint 字段，请结合其中的数学位移方向一起判断，不要把残影误判成多个独立物体。"
 )
 
@@ -36,7 +37,9 @@ VLM_SYSTEM_PROMPT_EN = (
     "- Static background/UI and the current moving subject stay sharp and solid (present, t0);\n"
     "- Moving trails preserve original object color and fade chronologically: "
     "faint blurred ghost (oldest t-2) -> semi-transparent ghost (previous t-1) -> solid crisp subject (now t0);\n"
-    "- On hard scene cuts or extreme whip-pans, it automatically switches to a left-to-right 1x3 strip;\n"
+    "- On hard scene cuts, extreme whip-pans, or when most of the frame changes (e.g. a camera push-in), it "
+    "automatically switches to a left-to-right 1x3 strip of complete frames (leftmost oldest, rightmost newest) "
+    "without any ghosts: compare the tiles;\n"
     "- Combine visual trails with any provided `motion_hint` text, and do not treat trails as duplicate objects."
 )
 
@@ -55,6 +58,12 @@ class MotionAnalysis:
     static_regions: list[str] = field(default_factory=list)
     active_regions: list[str] = field(default_factory=list)
     hint: str = ""
+    # Object-level tracks (direction per moving object), filled when 3+ frames are available.
+    objects: list[dict] = field(default_factory=list)
+    # Share of the frame's cells (16x9 grid) that changed, and whether that is most of the picture
+    # rather than one small object. A push-in changes little per pixel but does so everywhere.
+    change_spread: float = 0.0
+    wide_change: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -66,6 +75,9 @@ class MotionAnalysis:
             "static_regions": self.static_regions,
             "active_regions": self.active_regions,
             "hint": self.hint,
+            "objects": self.objects,
+            "change_spread": round(self.change_spread, 3),
+            "wide_change": self.wide_change,
         }
 
 
@@ -95,6 +107,11 @@ class GhostConfig:
     scene_cut_threshold: float = 0.32
     # In adaptive mode, emit a 1x3 horizontal strip on hard cuts instead of dropping history.
     strip_on_scene_cut: bool = True
+    # In adaptive mode, emit the plain frames side by side (1x3 strip, or a numbered grid for
+    # trajectories) when most of the frame changes and no direction can be computed, e.g. zooms.
+    tile_on_wide_change: bool = True
+    # Add per-object direction (from ghost_vision.trajectory) to motion_hint when 3+ frames exist.
+    object_hint: bool = True
 
     # Classic blend mode weights ordered NEWEST -> OLDEST (default: 55% / 30% / 15%).
     weights: tuple[float, ...] = (0.55, 0.30, 0.15)
@@ -206,13 +223,83 @@ def _local_box_peak(diff_map: np.ndarray) -> float:
     return float(np.max(acc))
 
 
+# Cells changed at 0.05 over a 3-frame window. On 302 bursts of real footage, steady shots stay
+# below 0.19 in three cases out of four while push-ins and pull-outs start at about 0.35.
+WIDE_CHANGE_SPREAD = 0.30
+WIDE_CHANGE_HINT = (
+    "大部分画面都在变化，不是单个小目标：可能是镜头推拉、旋转，或多处同时在动，"
+    "计算无法判断是哪一种，请对比各帧判断"
+)
+
+# Same amount of change, but detailed scenery all over the frame did not move at all.
+STEADY_CAMERA_HINT = "镜头基本没动，是画面里的人物或物体在大幅动作，请对比各帧判断"
+
+# Most of the frame still differs after the measured pan is removed: a pan alone is not the story.
+PAN_RESIDUAL_HINT = "扣除平移后大部分画面仍在变化，可能同时有镜头推拉，请对比各帧判断"
+
+
+LIGHT_CHANGE_HINT = "画面整体明暗在变化（淡入淡出、闪光或光照变化），未发现大范围位移"
+
+
+def _shift_direction(dx_pct: float, dy_pct: float) -> str:
+    horizontal = "向左" if dx_pct <= -1.5 else "向右" if dx_pct >= 1.5 else ""
+    vertical = "向上" if dy_pct <= -1.5 else "向下" if dy_pct >= 1.5 else ""
+    return horizontal + vertical
+
+
+def _unverified_shift_hint(dx_pct: float, dy_pct: float) -> str:
+    direction = _shift_direction(dx_pct, dy_pct)
+    return f"大部分画面都在变化，主要位移方向{direction}（可能是镜头平移或推拉，请对比各帧确认）"
+
+
+def _change_spread(
+    old_img: Image.Image,
+    new_img: Image.Image,
+    exclude: np.ndarray | None = None,
+    ignore_light: bool = True,
+) -> float:
+    """Share of 16x9 cells in which at least a tenth of the pixels changed.
+
+    `exclude` is an optional 72x128 bool mask of pixels whose change is already explained.
+    With `ignore_light`, a fade or flash (one gain and offset per channel for the whole frame)
+    is removed first, because it changes every pixel without moving anything.
+    """
+    a, b = (
+        np.asarray(im.convert("RGB").resize((128, 72), Image.Resampling.BILINEAR), dtype=np.float32)
+        for im in (old_img, new_img)
+    )
+
+    def spread(old: np.ndarray) -> float:
+        changed = np.abs(old - b).mean(axis=2) / 255.0 > 0.05
+        if exclude is not None:
+            changed &= ~exclude
+        return float((changed.reshape(9, 8, 16, 8).mean(axis=(1, 3)) >= 0.1).mean())
+
+    raw = spread(a)
+    if not ignore_light or raw == 0.0:
+        return raw
+    mean_a, mean_b = a.mean(axis=(0, 1)), b.mean(axis=(0, 1))
+    da, db = a - mean_a, b - mean_b
+    gain = (da * db).sum(axis=(0, 1)) / np.maximum((da * da).sum(axis=(0, 1)), 1e-3)
+    return min(raw, spread(da * gain + mean_b))
+
+
 def analyze_motion(
     prev_img: Image.Image,
     curr_img: Image.Image,
     config: GhostConfig | None = None,
+    oldest_img: Image.Image | None = None,
 ) -> MotionAnalysis:
-    """Compute a ~1-2ms mathematical motion summary between two consecutive frames."""
+    """Compute a ~1-2ms mathematical motion summary between two consecutive frames.
+
+    `oldest_img` (the frame before `prev_img`) widens the window used to decide whether most of
+    the frame is changing: a slow zoom moves too little between two neighbouring frames.
+    """
     cfg = config or GhostConfig()
+    window_start = oldest_img if oldest_img is not None else prev_img
+    spread = _change_spread(window_start, curr_img)
+    wide = spread >= WIDE_CHANGE_SPREAD
+    light_only = not wide and _change_spread(window_start, curr_img, ignore_light=False) >= WIDE_CHANGE_SPREAD
     # Use 128x72 for local diff peak so small 30-40px moving objects are preserved cleanly.
     diff_w, diff_h = 128, 72
     p_rgb = np.asarray(
@@ -252,7 +339,7 @@ def analyze_motion(
     is_truly_static = (
         change_intensity < cfg.static_threshold and local_peak < cfg.local_static_threshold
     )
-    if is_truly_static:
+    if is_truly_static and not wide:
         return MotionAnalysis(
             change_intensity=change_intensity,
             local_peak=local_peak,
@@ -262,6 +349,7 @@ def analyze_motion(
             static_regions=list(quad_maps.keys()),
             active_regions=[],
             hint=f"画面基本静止，变化强度 {change_intensity:.3f}",
+            change_spread=spread,
         )
 
     if change_intensity >= cfg.scene_cut_threshold:
@@ -275,6 +363,8 @@ def analyze_motion(
             static_regions=static_regions,
             active_regions=active_regions,
             hint=f"检测到硬切镜或剧烈跳变（变化强度 {change_intensity:.2f}）{mode_note}",
+            change_spread=spread,
+            wide_change=wide,
         )
 
     # Downsample 2x to 64x36 for sub-millisecond 2D FFT phase correlation.
@@ -302,16 +392,24 @@ def analyze_motion(
         elif dy_pct >= 1.5:
             dir_bits.append("向下")
             cam_bits.append("视角上抬")
-        prefix = "整体画面" if pan_ratio >= 0.35 else "主要目标"
-        cam_hint = f"（疑似{'/'.join(cam_bits)}）" if pan_ratio >= 0.35 else ""
-        parts.append(f"{prefix}{''.join(dir_bits)}移动{cam_hint}")
+        if pan_ratio >= 0.35:
+            parts.append(f"整体画面{''.join(dir_bits)}移动（疑似{'/'.join(cam_bits)}）")
+        elif wide:
+            parts.append(_unverified_shift_hint(dx_pct, dy_pct))
+        else:
+            parts.append(f"主要目标{''.join(dir_bits)}移动")
+    elif wide:
+        parts.append(WIDE_CHANGE_HINT)
+    elif light_only:
+        parts.append(LIGHT_CHANGE_HINT)
     else:
         if active_regions:
             parts.append(f"局部小目标变化集中在{'/'.join(active_regions)}")
         else:
             parts.append("画面存在局部变化")
 
-    if static_regions and len(static_regions) < 4:
+    # With a wide change "these corners are still" is only true for two neighbouring frames.
+    if static_regions and len(static_regions) < 4 and not wide:
         parts.append(f"{'/'.join(static_regions)}区域静止")
     parts.append(f"变化强度 {change_intensity:.3f}（局部峰值 {local_peak:.2f}）")
 
@@ -324,6 +422,8 @@ def analyze_motion(
         static_regions=static_regions,
         active_regions=active_regions,
         hint="，".join(parts),
+        change_spread=spread,
+        wide_change=wide,
     )
 
 
@@ -422,30 +522,32 @@ def _compose_diff_mode(
         return Image.fromarray(np.clip(np.rint(out), 0, 255).astype(np.uint8), mode="RGB")
 
     # Local motion mode: keep static background & newest subject 100% solid sharp!
-    canvas = t0.copy()
     diff_10 = np.mean(np.abs(t1 - t0), axis=2) / 255.0
+    diff_21 = np.mean(np.abs(t2_raw - t1), axis=2) / 255.0 if t2_raw is not None else None
 
-    if t2_raw is not None and t2_ghost is not None:
-        # Compute diff_21 from UNBLURRED t2_raw vs t1 so textured static backgrounds stay untouched!
-        diff_21 = np.mean(np.abs(t2_raw - t1), axis=2) / 255.0
-
-        # Where object WAS at t-2 (moved away between t-2 and t-1, and not covered by t0 arrival).
-        raw_old = ((diff_21 > cfg.diff_threshold) & (diff_10 <= cfg.diff_threshold * 1.15)).astype(
-            np.float32
-        )
-        alpha_old = (_feather_mask(raw_old, radius=1.4) * 0.28)[..., None]
-        canvas = canvas * (1.0 - alpha_old) + t2_ghost * alpha_old
-
-        # Where object WAS at t-1 (differs from both t-2 and t0).
-        raw_mid = ((diff_21 > cfg.diff_threshold) & (diff_10 > cfg.diff_threshold)).astype(
-            np.float32
-        )
-        alpha_mid = (_feather_mask(raw_mid, radius=1.1) * 0.40)[..., None]
-        canvas = canvas * (1.0 - alpha_mid) + t1_ghost * alpha_mid
-    else:
-        raw_mid = (diff_10 > cfg.diff_threshold).astype(np.float32)
-        alpha_mid = (_feather_mask(raw_mid, radius=1.1) * 0.34)[..., None]
-        canvas = canvas * (1.0 - alpha_mid) + t1_ghost * alpha_mid
+    # The router already decided something moves. If the regular threshold selects no pixel
+    # (a low-contrast subject), retry once with a gentler one so image and metadata agree.
+    thresholds = [cfg.diff_threshold, max(0.04, cfg.diff_threshold * 0.5)]
+    for attempt, thr in enumerate(thresholds):
+        canvas = t0.copy()
+        if diff_21 is not None and t2_ghost is not None:
+            # Motion masks come from UNBLURRED frames so textured static backgrounds stay untouched.
+            # Where object WAS at t-2 (moved away between t-2 and t-1, and not covered by t0 arrival).
+            raw_old = ((diff_21 > thr) & (diff_10 <= thr * 1.15)).astype(np.float32)
+            # Where object WAS at t-1 (differs from both t-2 and t0).
+            raw_mid = ((diff_21 > thr) & (diff_10 > thr)).astype(np.float32)
+            painted = bool(raw_old.any() or raw_mid.any())
+            alpha_old = (_feather_mask(raw_old, radius=1.4) * 0.28)[..., None]
+            canvas = canvas * (1.0 - alpha_old) + t2_ghost * alpha_old
+            alpha_mid = (_feather_mask(raw_mid, radius=1.1) * 0.40)[..., None]
+            canvas = canvas * (1.0 - alpha_mid) + t1_ghost * alpha_mid
+        else:
+            raw_mid = (diff_10 > thr).astype(np.float32)
+            painted = bool(raw_mid.any())
+            alpha_mid = (_feather_mask(raw_mid, radius=1.1) * 0.34)[..., None]
+            canvas = canvas * (1.0 - alpha_mid) + t1_ghost * alpha_mid
+        if painted or attempt == len(thresholds) - 1:
+            break
 
     return Image.fromarray(np.clip(np.rint(canvas), 0, 255).astype(np.uint8), mode="RGB")
 
@@ -485,13 +587,32 @@ def compose_ghost_result(
             motion=motion,
         )
 
-    motion = analyze_motion(aligned_chrono[-2], aligned_chrono[-1], config=cfg)
+    oldest = aligned_chrono[-3] if len(aligned_chrono) >= 3 else None
+    motion = analyze_motion(aligned_chrono[-2], aligned_chrono[-1], config=cfg, oldest_img=oldest)
     scene_cut = motion.change_intensity >= cfg.scene_cut_threshold
+
+    # A cut between the two OLDER frames would smear the previous scene over the new one.
+    if len(aligned_chrono) >= 3 and not scene_cut:
+        older_motion = analyze_motion(aligned_chrono[-3], aligned_chrono[-2], config=cfg)
+        older = older_motion.change_intensity
+        # Either a clear cut, or a jump that changed most of the frame followed by a nearly
+        # unchanged pair (the new scene settled right after it): in both cases the oldest
+        # frame belongs to another shot. One object that merely slows down changes only a
+        # small part of the frame and keeps its history.
+        settled = (
+            older >= 0.5 * cfg.scene_cut_threshold
+            and older_motion.pan_ratio >= 0.5
+            and older >= 4.0 * max(motion.change_intensity, 0.005)
+        )
+        if older >= cfg.scene_cut_threshold or settled:
+            aligned_chrono = aligned_chrono[-2:]
+            motion = analyze_motion(aligned_chrono[-2], aligned_chrono[-1], config=cfg)
 
     if cfg.adaptive:
         if (
             motion.change_intensity < cfg.static_threshold
             and motion.local_peak < cfg.local_static_threshold
+            and not motion.wide_change
         ):
             return GhostFrameResult(
                 image=aligned_chrono[-1].copy(),
@@ -514,6 +635,49 @@ def compose_ghost_result(
                 scene_cut=True,
                 motion=motion,
             )
+
+    direction_known = "整体画面" in motion.hint
+    if cfg.object_hint and len(aligned_chrono) >= 3 and not scene_cut:
+        from .flow import camera_steady  # local imports: both build on this module
+        from .trajectory import track_objects
+
+        tracking = track_objects(aligned_chrono)
+        strength = f"变化强度 {motion.change_intensity:.3f}（局部峰值 {motion.local_peak:.2f}）"
+        if motion.wide_change and tracking.camera and not direction_known:
+            # The measured pan replaces "cannot tell what this is".
+            motion.hint = f"{PAN_RESIDUAL_HINT}，{strength}" if tracking.skipped_reason else strength
+        elif motion.wide_change and direction_known and not tracking.camera:
+            # The global shift does not line the frames up, so it is not a plain pan
+            # (a zoom whose focus is off-centre looks like one).
+            direction_known = False
+            motion.hint = f"{_unverified_shift_hint(motion.dx_pct, motion.dy_pct)}，{strength}"
+        if motion.wide_change and WIDE_CHANGE_HINT in motion.hint and camera_steady(aligned_chrono):
+            motion.hint = motion.hint.replace(WIDE_CHANGE_HINT, STEADY_CAMERA_HINT)
+        if tracking.tracks:
+            motion.objects = [t.to_dict() for t in tracking.tracks]
+            if motion.wide_change and not tracking.camera and not direction_known:
+                # Tracks that explain the change (one large subject) keep the ghost image.
+                rest = _change_spread(aligned_chrono[0], aligned_chrono[-1], tracking.explained_mask())
+                if rest < WIDE_CHANGE_SPREAD:
+                    motion.wide_change = False
+                    motion.hint = strength
+            motion.hint = f"{tracking.hint}；{motion.hint}"
+        elif tracking.camera and "整体画面" not in motion.hint:
+            # A pan across mostly flat scenery moves too few pixels for the global analysis
+            # to call it a pan; the tracker's camera estimate does, so say it up front.
+            motion.hint = f"镜头：{tracking.camera['hint']}；{motion.hint}"
+        if tracking.camera:
+            direction_known = direction_known or not tracking.skipped_reason
+
+    if cfg.adaptive and cfg.tile_on_wide_change and motion.wide_change and not scene_cut and not direction_known:
+        # Ghosts of a zoom are faint double edges everywhere; plain frames side by side are readable.
+        motion.hint += "；已改用横排拼图，从左到右为从旧到新"
+        return GhostFrameResult(
+            image=_make_horizontal_strip(aligned_chrono, cfg.max_width),
+            mode_used="strip_1x3",
+            scene_cut=False,
+            motion=motion,
+        )
 
     newest_first = list(reversed(aligned_chrono))
     if cfg.mode == "diff":
@@ -571,24 +735,7 @@ class GhostCompositor:
         while len(self._buffer) > self.config.window_size:
             self._buffer.popleft()
 
-        no_resize_cfg = GhostConfig(
-            mode=self.config.mode,
-            adaptive=self.config.adaptive,
-            static_threshold=self.config.static_threshold,
-            local_static_threshold=self.config.local_static_threshold,
-            scene_cut_threshold=self.config.scene_cut_threshold,
-            strip_on_scene_cut=self.config.strip_on_scene_cut,
-            weights=self.config.weights,
-            blur_radii=self.config.blur_radii,
-            enable_tint=self.config.enable_tint,
-            oldest_tint_rgb=self.config.oldest_tint_rgb,
-            oldest_tint_offset=self.config.oldest_tint_offset,
-            diff_threshold=self.config.diff_threshold,
-            global_pan_ratio=self.config.global_pan_ratio,
-            max_width=None,
-            output_format=self.config.output_format,
-            jpeg_quality=self.config.jpeg_quality,
-        )
+        no_resize_cfg = replace(self.config, max_width=None)
 
         if scene_cut and not (self.config.adaptive and self.config.strip_on_scene_cut):
             # Non-strip mode: drop stale history immediately before composing.

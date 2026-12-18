@@ -18,6 +18,7 @@ from PIL import Image
 
 from .core import GhostCompositor, GhostConfig, GhostFrameResult, compose_ghost_result
 
+_FPS_RE = re.compile(r"Video:.*?(\d+(?:\.\d+)?) fps")
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 
 
@@ -82,6 +83,16 @@ def _probe_duration_sec(video_path: Path, ffmpeg_bin: str) -> float | None:
         total = h * 3600.0 + m * 60.0 + s
         return total if total > 0 else None
     return None
+
+
+def _probe_fps(video_path: Path, ffmpeg_bin: str) -> float | None:
+    """Return the frame rate FFmpeg reports for the first video stream."""
+    proc = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", "-i", str(video_path)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    match = _FPS_RE.search(proc.stderr or "")
+    return float(match.group(1)) if match and float(match.group(1)) > 0 else None
 
 
 def _save_image(img: Image.Image, path: Path, config: GhostConfig) -> None:
